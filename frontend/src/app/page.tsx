@@ -50,7 +50,13 @@ export default function Dashboard() {
     };
 
     fetchData();
-    const interval = setInterval(fetchData, 10000);
+    // Chart data fetched only once — no polling to prevent re-animation
+    const interval = setInterval(() => {
+      fetch("http://localhost:8000/api/v1/dashboard/kpi")
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) setKpi(data); })
+        .catch(() => {});
+    }, 10000);
     return () => clearInterval(interval);
   }, []);
 
@@ -159,8 +165,8 @@ export default function Dashboard() {
                 itemStyle={{ color: '#e2e8f0' }}
               />
               <Legend wrapperStyle={{ paddingTop: '20px' }} />
-              <Line type="monotone" name="AI Hajmi (m³)" dataKey="ai_volume_m3" stroke="#3b82f6" strokeWidth={3} dot={{ r: 4, fill: '#3b82f6' }} activeDot={{ r: 6 }} />
-              <Line type="monotone" name="Tarozi (m³)" dataKey="scale_volume_m3" stroke="#10b981" strokeWidth={3} dot={{ r: 4, fill: '#10b981' }} activeDot={{ r: 6 }} />
+              <Line type="monotone" name="AI Hajmi (m³)" dataKey="ai_volume_m3" stroke="#3b82f6" strokeWidth={3} dot={{ r: 4, fill: '#3b82f6' }} activeDot={{ r: 6 }} isAnimationActive={false} />
+              <Line type="monotone" name="Tarozi (m³)" dataKey="scale_volume_m3" stroke="#10b981" strokeWidth={3} dot={{ r: 4, fill: '#10b981' }} activeDot={{ r: 6 }} isAnimationActive={false} />
             </LineChart>
           </ResponsiveContainer>
         </div>

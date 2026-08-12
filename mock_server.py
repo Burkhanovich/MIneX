@@ -2,6 +2,8 @@ import http.server
 import json
 import math
 import random
+import threading
+import time
 from datetime import datetime, timezone, timedelta
 
 # ─── Geo constants ────────────────────────────────────────────────────────────
@@ -218,102 +220,248 @@ DUMP_FIXED = [
 ]
 
 
+# ─── Global Queues ────────────────────────────────────────────────────────────
+EXC_QUEUES = {ex["id"]: 0 for ex in EXCAVATOR_FIXED}
+DUMP_QUEUES = {dp["id"]: 0 for dp in DUMP_FIXED}
+
+
+def geo_dist(lat1, lon1, lat2, lon2) -> float:
+    """Fast Euclidean distance in degrees — enough for same-mine proximity ranking."""
+    dlat = (lat2 - lat1) / MAX_R_LAT   # normalise to unit circle
+    dlon = (lon2 - lon1) / MAX_R_LON
+    return math.sqrt(dlat * dlat + dlon * dlon)
+
+
+def nearest_excavator(from_lat, from_lon):
+    """
+    Pick the excavator that minimises a weighted score:
+      score = queue_count * 10  +  distance
+    This means:
+      - Any idle (queue=0) excavator always wins over a busy (queue≥1) one
+        regardless of distance, unless all excavators are busy — then pick nearest.
+    """
+    def score(ex):
+        dist = geo_dist(from_lat, from_lon, ex["lat"], ex["lon"])
+        return EXC_QUEUES[ex["id"]] * 10.0 + dist
+    return min(EXCAVATOR_FIXED, key=score)
+
+
+def nearest_dump(from_lat, from_lon):
+    """Pick the nearest dump point. Queue is checked but not blocking."""
+    def score(dp):
+        dist = geo_dist(from_lat, from_lon, dp["lat"], dp["lon"])
+        # Prefer less-congested dumps, but distance dominates
+        return DUMP_QUEUES[dp["id"]] * 0.5 + dist
+    return min(DUMP_FIXED, key=score)
+
+
+LAST_DUMP_INDEX = 0
+
+def next_sequential_dump():
+    """Select dump points in a strict round-robin sequence to distribute traffic evenly."""
+    global LAST_DUMP_INDEX
+    dp = DUMP_FIXED[LAST_DUMP_INDEX]
+    LAST_DUMP_INDEX = (LAST_DUMP_INDEX + 1) % len(DUMP_FIXED)
+    return dp
+
+
 # ─── Vehicle state machine ────────────────────────────────────────────────────
 
 class VehicleState:
-    # Phase boundaries
-    # Status changes ONLY when vehicle physically arrives at excavator or dump point
-    LOAD_END   = 0.05   # 5 %  – time spent loading at excavator
-    DUMP_START = 0.50   # 50 % – arrives at dump point
-    DUMP_END   = 0.55   # 55 % – done unloading → immediately EMPTY + return
-
-    def __init__(self, vid: int, exc_idx: int, dump_idx: int):
-        self.vid   = vid
+    def __init__(self, vid: int):
+        self.vid = vid
         self.plate = f"10-A-{vid:03d}"
-        self.exc   = EXCAVATOR_FIXED[exc_idx % len(EXCAVATOR_FIXED)]
-        self.dump  = DUMP_FIXED[dump_idx % len(DUMP_FIXED)]
-        self.phase = random.random()
-        # Even slower cycle: full round trip ~30-40 minutes (at 2s poll interval)
-        self.cycle_speed = random.uniform(0.0006, 0.0010)
-        self.status = "empty"
+        
+        # Explicit Finite State Machine
+        self.state = "IDLE_EMPTY"
+        self.status = "empty"  # Pure function of state
+        
+        self.exc = None
+        self.dump = None
+        self.path = []
+        self.path_progress = 0.0
+        self.path_duration = 0.0
+        
+        self.state_timer = 0.0
+        self.target_duration = 0.0
+        self.stall_duration = 0.0
+        
+        # Start at a surface dump point (round-robin initial distribution)
+        dp = DUMP_FIXED[vid % len(DUMP_FIXED)]
+        self.lat, self.lon, self.alt = dp["lat"], dp["lon"], 0.0
+        
+    def _assign_excavator(self, exc_id):
+        if self.exc: EXC_QUEUES[self.exc["id"]] -= 1
+        self.exc = next(e for e in EXCAVATOR_FIXED if e["id"] == exc_id)
+        EXC_QUEUES[exc_id] += 1
 
-        exc_alt = get_altitude(self.exc["lat"], self.exc["lon"])
-        self.going_path     = compute_going_path(
-            self.exc["lat"], self.exc["lon"], exc_alt,
-            self.dump["lat"], self.dump["lon"]
-        )
-        self.returning_path = compute_returning_path(
-            self.dump["lat"], self.dump["lon"],
-            self.exc["lat"], self.exc["lon"], exc_alt
-        )
+    def _assign_dump(self, dump_id):
+        if self.dump: DUMP_QUEUES[self.dump["id"]] -= 1
+        self.dump = next(d for d in DUMP_FIXED if d["id"] == dump_id)
+        DUMP_QUEUES[dump_id] += 1
 
-    def tick(self):
-        self.phase = (self.phase + self.cycle_speed) % 1.0
-        p = self.phase
-        # Status changes ONLY at arrival boundaries — constant during travel
-        if   p < self.LOAD_END:    self.status = "loading"  # at excavator
-        elif p < self.DUMP_START:  self.status = "full"     # travelling full — LOCKED
-        elif p < self.DUMP_END:    self.status = "loading"  # at dump (unloading)
-        else:                      self.status = "empty"    # travelling empty — LOCKED
+    def tick(self, dt=2.0):
+        self.state_timer += dt
+        
+        # ── SAFEGUARD: Prevent infinite stalling ──
+        if self.stall_duration > 0 and self.state_timer > self.stall_duration:
+            print(f"[WARN] Truck {self.plate} stalled in {self.state}. Forcing reset to IDLE_EMPTY.")
+            if self.exc: EXC_QUEUES[self.exc["id"]] -= 1
+            if self.dump: DUMP_QUEUES[self.dump["id"]] -= 1
+            self.exc, self.dump, self.state = None, None, "IDLE_EMPTY"
+
+        # ── STATE MACHINE TRANSITIONS ──
+        # STATUS–COLOR CONTRACT (enforced only in FSM, never elsewhere):
+        #   IDLE_EMPTY           → status="empty"   → Blue  (#60a5fa)
+        #   EN_ROUTE_TO_EXCAVATOR→ status="empty"   → Blue  (#60a5fa)
+        #   LOADING              → status="loading" → Amber (#f59e0b)
+        #   EN_ROUTE_TO_DUMP     → status="full"    → Green (#34d399)
+        #   UNLOADING            → status="loading" → Amber (#f59e0b)
+
+        if self.state == "IDLE_EMPTY":
+            self.status = "empty"
+            # ── Dispatch: nearest excavator (idle-first, then proximity) ──
+            best_exc = nearest_excavator(self.lat, self.lon)
+            self._assign_excavator(best_exc["id"])
+
+            exc_alt = get_altitude(self.exc["lat"], self.exc["lon"])
+            self.path = compute_returning_path(
+                self.lat, self.lon,
+                self.exc["lat"], self.exc["lon"], exc_alt
+            )
+            self.state        = "EN_ROUTE_TO_EXCAVATOR"
+            self.path_progress = 0.0
+            # 360 seconds constant travel time (6 minutes downhill)
+            self.path_duration = 360.0
+            self.state_timer   = 0.0
+            self.target_duration = self.path_duration
+            self.stall_duration  = self.path_duration * 4.0
+
+        elif self.state == "EN_ROUTE_TO_EXCAVATOR":
+            self.status = "empty"   # BLUE throughout journey to excavator
+            self.path_progress += dt / self.path_duration
+            if self.path_progress >= 1.0:
+                self.path_progress = 1.0
+                self._update_pos()  # snap to exact excavator position
+                self.state        = "LOADING"
+                self.status       = "loading"  # AMBER — arrived at excavator
+                self.state_timer  = 0.0
+                # Loading: strictly 5.0 seconds as requested
+                self.target_duration = 5.0
+                self.stall_duration  = self.target_duration * 4.0
+            else:
+                self._update_pos()
+
+        elif self.state == "LOADING":
+            self.status = "loading"  # AMBER — at excavator, loading
+            if self.state_timer >= self.target_duration:
+                # Release excavator queue slot
+                if self.exc: EXC_QUEUES[self.exc["id"]] -= 1
+                self.exc = None
+
+                # ── Dispatch: sequential dump point ──
+                best_dump = next_sequential_dump()
+                self._assign_dump(best_dump["id"])
+
+                self.path = compute_going_path(
+                    self.lat, self.lon, self.alt,
+                    self.dump["lat"], self.dump["lon"]
+                )
+                self.state        = "EN_ROUTE_TO_DUMP"
+                self.status       = "full"   # GREEN — loaded, heading to dump
+                self.path_progress = 0.0
+                # 360 seconds constant travel time (6 minutes uphill)
+                self.path_duration = 360.0
+                self.state_timer   = 0.0
+                self.target_duration = self.path_duration
+                self.stall_duration  = self.path_duration * 4.0
+
+        elif self.state == "EN_ROUTE_TO_DUMP":
+            self.status = "full"    # GREEN throughout journey to dump
+            self.path_progress += dt / self.path_duration
+            if self.path_progress >= 1.0:
+                self.path_progress = 1.0
+                self._update_pos()  # snap to exact dump position
+                self.state        = "UNLOADING"
+                self.status       = "loading"  # AMBER — arrived at dump
+                self.state_timer  = 0.0
+                # Unloading: 3–4 seconds
+                self.target_duration = random.uniform(3.0, 4.0)
+                self.stall_duration  = self.target_duration * 4.0
+            else:
+                self._update_pos()
+
+        elif self.state == "UNLOADING":
+            self.status = "loading"  # AMBER — at dump, unloading
+            if self.state_timer >= self.target_duration:
+                # Release dump queue slot, go empty immediately — no idle wait
+                if self.dump: DUMP_QUEUES[self.dump["id"]] -= 1
+                self.dump        = None
+                self.state       = "IDLE_EMPTY"
+                self.stall_duration = 0.0
+
+    def _update_pos(self):
+        wp = interpolate_waypoints(self.path, self.path_progress)
+        self.lat, self.lon, self.alt = wp["lat"], wp["lon"], wp["alt"]
 
     def position(self):
-        p = self.phase
-        if p < self.LOAD_END:
-            return self.exc["lat"], self.exc["lon"], get_altitude(self.exc["lat"], self.exc["lon"])
-        elif p < self.DUMP_START:
-            t  = (p - self.LOAD_END) / (self.DUMP_START - self.LOAD_END)
-            wp = interpolate_waypoints(self.going_path, t)
-        elif p < self.DUMP_END:
-            return self.dump["lat"], self.dump["lon"], 0.0
-        else:
-            t  = (p - self.DUMP_END) / (1.0 - self.DUMP_END)
-            wp = interpolate_waypoints(self.returning_path, t)
-        return round(wp["lat"], 6), round(wp["lon"], 6), round(wp["alt"], 1)
+        return round(self.lat, 6), round(self.lon, 6), round(self.alt, 1)
 
     def speed(self) -> float:
-        p = self.phase
-        if p < self.LOAD_END or (self.DUMP_START <= p < self.DUMP_END):
-            return round(random.uniform(0, 2), 1)   # stationary
-        # Speed proportional to phase progress (accelerate from stop, slow to stop)
-        if p < self.DUMP_START:
-            t = (p - self.LOAD_END) / (self.DUMP_START - self.LOAD_END)
-        else:
-            t = (p - self.DUMP_END) / (1.0 - self.DUMP_END)
-        # Bell curve: fast in middle, slow at start/end
-        bell = math.sin(t * math.pi)
-        return round(12 + bell * 26 + random.uniform(-2, 2), 1)
+        if self.state in ("LOADING", "UNLOADING", "IDLE_EMPTY") or self.path_duration <= 0:
+            return 0.0
+        # Constant realistic speed for display: 25.0 km/h downhill, 15.0 km/h uphill
+        if self.state == "EN_ROUTE_TO_EXCAVATOR":
+            return 25.0
+        elif self.state == "EN_ROUTE_TO_DUMP":
+            return 15.0
+        return 20.0
 
 
-# 10 vehicles distributed across excavators and dump points
-VEHICLES = [
-    VehicleState(1,  0, 0),
-    VehicleState(2,  1, 1),
-    VehicleState(3,  2, 2),
-    VehicleState(4,  3, 3),
-    VehicleState(5,  4, 0),
-    VehicleState(6,  5, 1),
-    VehicleState(7,  0, 2),
-    VehicleState(8,  1, 3),
-    VehicleState(9,  2, 0),
-    VehicleState(10, 3, 1),
-]
+# 10 vehicles distributed dynamically
+VEHICLES = [VehicleState(i+1) for i in range(10)]
 
-# Stagger phases so not all vehicles are at the same point in their cycle
+# Initialize and stagger vehicles so they don't cluster
 for i, v in enumerate(VEHICLES):
-    v.phase = (i / len(VEHICLES) + random.uniform(-0.04, 0.04)) % 1.0
+    v.tick(dt=0.0) # force initial assignment
+    v.path_progress = i / len(VEHICLES)
+    v.state_timer = v.path_progress * v.path_duration
+    v._update_pos()   # sync lat/lon to staggered progress
+
+# ─── Thread-safe simulation loop ──────────────────────────────────────────────
+# Runs independently of HTTP polling. dt = real elapsed wall-clock seconds.
+# This guarantees speed is constant regardless of how often the browser polls.
+
+SIM_LOCK = threading.Lock()
+
+def run_simulation():
+    last = time.monotonic()
+    while True:
+        time.sleep(1.0)
+        now = time.monotonic()
+        dt  = now - last
+        last = now
+        with SIM_LOCK:
+            for v in VEHICLES:
+                v.tick(dt=dt)
+
+_sim_thread = threading.Thread(target=run_simulation, daemon=True)
+_sim_thread.start()
 
 # Pre-cache route waypoints (static – computed once at startup)
-ROUTES = [
-    {
+ROUTES = []
+for i, v in enumerate(VEHICLES):
+    exc = EXCAVATOR_FIXED[i % len(EXCAVATOR_FIXED)]
+    dump = DUMP_FIXED[i % len(DUMP_FIXED)]
+    exc_alt = get_altitude(exc["lat"], exc["lon"])
+    ROUTES.append({
         "vehicle_id":   v.vid,
         "plate":        v.plate,
-        "going":        v.going_path,
-        "returning":    v.returning_path,
-        "excavator_id": v.exc["id"],
-        "dump_id":      v.dump["id"],
-    }
-    for v in VEHICLES
-]
+        "going":        compute_going_path(exc["lat"], exc["lon"], exc_alt, dump["lat"], dump["lon"]),
+        "returning":    compute_returning_path(dump["lat"], dump["lon"], exc["lat"], exc["lon"], exc_alt),
+        "excavator_id": exc["id"],
+        "dump_id":      dump["id"],
+    })
 
 
 # ─── Terrain generator ────────────────────────────────────────────────────────
@@ -409,27 +557,30 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == "/api/v1/gps/positions":
             positions = []
-            for v in VEHICLES:
-                v.tick()
-                lat, lon, alt = v.position()
-                positions.append({
-                    "vehicle_id":  v.vid,
-                    "plate":       v.plate,
-                    "latitude":    lat,
-                    "longitude":   lon,
-                    "altitude_m":  alt,
-                    "speed_kmh":   v.speed(),
-                    "status":      v.status,
-                    "geofence_ok": True,
-                    "is_simulation": True,
-                })
-            self.send_json({"positions": positions, "simulation_mode": True})
+            with SIM_LOCK:
+                snapshot = [
+                    {
+                        "vehicle_id":    v.vid,
+                        "plate":         v.plate,
+                        "latitude":      round(v.lat, 6),
+                        "longitude":     round(v.lon, 6),
+                        "altitude_m":    round(v.alt, 1),
+                        "speed_kmh":     v.speed(),
+                        "status":        v.status,
+                        "path":          v.path,
+                        "path_progress": v.path_progress,
+                        "geofence_ok":   True,
+                        "is_simulation": True,
+                    }
+                    for v in VEHICLES
+                ]
+            self.send_json({"positions": snapshot, "simulation_mode": True})
 
         elif path == "/api/v1/gps/excavators":
-            loading_excavators = set(v.exc["id"] for v in VEHICLES if v.status == "loading" and v.phase < VehicleState.LOAD_END)
             excavators = []
             for ex in EXCAVATOR_FIXED:
                 alt = get_altitude(ex["lat"], ex["lon"])
+                is_working = EXC_QUEUES[ex["id"]] > 0
                 excavators.append({
                     "id":            ex["id"],
                     "name":          ex["name"],
@@ -437,7 +588,7 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                     "longitude":     ex["lon"],
                     "altitude_m":    alt,
                     "bucket_count":  random.randint(80, 500),
-                    "status":        "working" if ex["id"] in loading_excavators else "idle",
+                    "status":        "working" if is_working else "idle",
                     "is_simulation": True,
                 })
             self.send_json({"excavators": excavators, "simulation_mode": True})

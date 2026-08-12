@@ -11,6 +11,8 @@ interface Vehicle {
   speed_kmh: number;
   status: "loading" | "empty" | "full" | "idle" | "active" | "returning";
   geofence_ok: boolean;
+  path?: WP[];
+  path_progress?: number;
 }
 interface Excavator {
   id: number; name: string;
@@ -28,6 +30,8 @@ interface TerrainStep {
 }
 // Per-vehicle smooth interpolation record
 interface InterpEntry {
+  fromProgress: number; toProgress: number;
+  path: WP[];
   fromLat: number; fromLon: number; fromAlt: number;
   toLat:   number; toLon:   number; toAlt:   number;
   startMs: number; durationMs: number;
@@ -67,9 +71,9 @@ const CENTER_LON   = 64.5778;
 const POLL_MS      = 2000;    // server poll interval
 const INTERP_MS    = 2300;    // slightly longer → smooth overlap between polls
 
-// ─── Ease function ────────────────────────────────────────────────────────────
+// ─── Linear (constant speed) interpolation — no acceleration/deceleration ────
 function easeInOut(t: number): number {
-  return t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+  return t; // Linear: perfectly constant speed, no ease-in or ease-out
 }
 
 interface Map3DProps { showcaseMode?: boolean; }
@@ -101,20 +105,43 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
     const now = Date.now();
     vehicles.forEach(v => {
       const prev = interpMap.current.get(v.vehicle_id);
-      // Current interpolated position (where vehicle appears on screen right now)
-      let curLat = v.latitude, curLon = v.longitude, curAlt = v.altitude_m;
-      if (prev) {
-        const t = Math.min(1, (now - prev.startMs) / prev.durationMs);
-        const e = easeInOut(t);
-        curLat = prev.fromLat + (prev.toLat - prev.fromLat) * e;
-        curLon = prev.fromLon + (prev.toLon - prev.fromLon) * e;
-        curAlt = prev.fromAlt + (prev.toAlt - prev.fromAlt) * e;
+      const currentStatus = v.status;
+      
+      let pathChanged = false;
+      if (prev && prev.path && v.path) {
+        if (prev.path.length !== v.path.length) pathChanged = true;
+        else if (prev.path[0].lat !== v.path[0].lat || prev.path[0].lon !== v.path[0].lon) pathChanged = true;
+      } else if (!prev || (!prev.path && v.path)) {
+        pathChanged = true;
       }
+
+      let curProg = v.path_progress || 0;
+      let curLat = v.latitude, curLon = v.longitude, curAlt = v.altitude_m;
+      
+      if (prev && !pathChanged) {
+        const t = Math.min(1, (now - prev.startMs) / prev.durationMs);
+        if (prev.path && prev.path.length > 0) {
+            curProg = prev.fromProgress + (prev.toProgress - prev.fromProgress) * t;
+        } else {
+            curLat = prev.fromLat + (prev.toLat - prev.fromLat) * t;
+            curLon = prev.fromLon + (prev.toLon - prev.fromLon) * t;
+            curAlt = prev.fromAlt + (prev.toAlt - prev.fromAlt) * t;
+        }
+      }
+      
+      let duration = POLL_MS;
+      if (prev) {
+        // Measure exact time elapsed between server updates with safeguard clamping
+        duration = Math.max(POLL_MS * 0.8, Math.min(POLL_MS * 3.0, now - prev.startMs));
+      }
+      
       interpMap.current.set(v.vehicle_id, {
+        fromProgress: curProg, toProgress: v.path_progress || 0,
+        path: v.path || [],
         fromLat: curLat, fromLon: curLon, fromAlt: curAlt,
-        toLat:   v.latitude, toLon: v.longitude, toAlt: v.altitude_m,
-        startMs: now, durationMs: INTERP_MS,
-        status:  v.status, speed: v.speed_kmh,
+        toLat: v.latitude, toLon: v.longitude, toAlt: v.altitude_m,
+        startMs: now, durationMs: duration,
+        status: currentStatus, speed: v.speed_kmh,
       });
     });
   }, [vehicles]);
@@ -265,22 +292,21 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
 
     // ── Route paths ─────────────────────────────────────────────────────
     if (showRoutes) {
-      routes.forEach(route => {
-        const drawPath = (waypoints: WP[], dash: number[], color: string) => {
-          if (!waypoints.length) return;
-          ctx.setLineDash(dash);
-          ctx.lineWidth   = 1.0;
-          ctx.strokeStyle = color;
-          ctx.beginPath();
-          waypoints.forEach((wp, k) => {
-            const { sx, sy } = proj(wp.lat, wp.lon, wp.alt);
-            k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
-          });
-          ctx.stroke();
-          ctx.setLineDash([]);
-        };
-        drawPath(route.going,     [5, 9],  "rgba(245,158,11,0.35)");   // amber dashed
-        drawPath(route.returning, [3, 11], "rgba(96,165,250,0.30)");   // blue dashed
+      vehicles.forEach(v => {
+        if (!v.path || v.path.length === 0) return;
+        const dash = v.status === "empty" ? [3, 11] : [5, 9];
+        const color = v.status === "empty" ? "rgba(96,165,250,0.30)" : "rgba(245,158,11,0.35)";
+        
+        ctx.setLineDash(dash);
+        ctx.lineWidth   = 1.0;
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        v.path.forEach((wp, k) => {
+          const { sx, sy } = proj(wp.lat, wp.lon, wp.alt);
+          k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
+        });
+        ctx.stroke();
+        ctx.setLineDash([]);
       });
     }
 
@@ -360,23 +386,50 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
       excHits.push({ sx, sy, e: ex });
     });
 
-    // ── Vehicles with smooth interpolation ──────────────────────────────
+    // ── Vehicles with Decoupled Path Interpolation ──────────────────────────────
     const vehHits: {sx:number;sy:number;v:Vehicle;iLat:number;iLon:number;iAlt:number}[] = [];
+    
+    // Path interpolator helper
+    const interpolateWP = (waypoints: WP[], progress: number): WP => {
+      if (!waypoints || waypoints.length === 0) return { lat: 0, lon: 0, alt: 0 };
+      if (progress <= 0) return waypoints[0];
+      if (progress >= 1) return waypoints[waypoints.length - 1];
+      const idxF = progress * (waypoints.length - 1);
+      const idx = Math.floor(idxF);
+      const frac = idxF - idx;
+      const a = waypoints[idx];
+      const b = waypoints[Math.min(idx + 1, waypoints.length - 1)];
+      return {
+        lat: a.lat + (b.lat - a.lat) * frac,
+        lon: a.lon + (b.lon - a.lon) * frac,
+        alt: a.alt + (b.alt - a.alt) * frac,
+      };
+    };
+
     vehicles.forEach(v => {
       const entry = interpMap.current.get(v.vehicle_id);
       let iLat = v.latitude, iLon = v.longitude, iAlt = v.altitude_m;
+      
       if (entry) {
-        const t = Math.min(1, (now - entry.startMs) / entry.durationMs);
-        const e = easeInOut(t);
-        iLat = entry.fromLat + (entry.toLat - entry.fromLat) * e;
-        iLon = entry.fromLon + (entry.toLon - entry.fromLon) * e;
-        iAlt = entry.fromAlt + (entry.toAlt - entry.fromAlt) * e;
+        const elapsed = now - entry.startMs;
+        // Allow up to 1.15 extrapolation to prevent freezes during minor poll jitter
+        const clampT = Math.max(0, Math.min(1.15, elapsed / entry.durationMs));
+        
+        if (entry.path && entry.path.length > 0) {
+            const p = entry.fromProgress + (entry.toProgress - entry.fromProgress) * clampT;
+            const wp = interpolateWP(entry.path, p);
+            iLat = wp.lat; iLon = wp.lon; iAlt = wp.alt;
+        } else {
+            iLat = entry.fromLat + (entry.toLat - entry.fromLat) * clampT;
+            iLon = entry.fromLon + (entry.toLon - entry.fromLon) * clampT;
+            iAlt = entry.fromAlt + (entry.toAlt - entry.fromAlt) * clampT;
+        }
       }
 
       const { sx, sy } = proj(iLat, iLon, iAlt);
       const hov        = hovered?.type === "vehicle" && hovered.data.vehicle_id === v.vehicle_id;
       const r          = hov ? 13 : 10;
-      const color      = STATUS_COLOR[v.status] || "#94a3b8";
+      const color      = STATUS_COLOR[entry?.status || v.status] || "#94a3b8";
       const moving     = (entry?.speed ?? v.speed_kmh) > 5;
 
       // Animated pulse rings (only while moving)

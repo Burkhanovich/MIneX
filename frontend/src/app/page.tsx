@@ -11,7 +11,8 @@ import {
   Legend,
   ResponsiveContainer
 } from "recharts";
-import { Activity, Truck, AlertTriangle, CheckCircle } from "lucide-react";
+import { Activity, Truck, AlertTriangle, CheckCircle, Map as MapIcon } from "lucide-react";
+import Link from "next/link";
 
 interface KPI {
   as_of: string;
@@ -70,12 +71,18 @@ export default function Dashboard() {
           </h1>
           <p className="text-sm text-slate-400 mt-1">Hajm nazorati va logistika boshqaruvi</p>
         </div>
-        <div className="text-right">
-          {kpi.simulation_mode && (
-            <span className="inline-block px-3 py-1 bg-yellow-500/20 text-yellow-400 rounded-full text-xs font-medium border border-yellow-500/30 mb-2">
-              SIMULYATSIYA REJIMI
-            </span>
-          )}
+        <div className="text-right flex flex-col items-end">
+          <div className="flex gap-3 mb-2">
+            <Link href="/map3d" className="flex items-center gap-2 px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-colors shadow-lg shadow-blue-900/20">
+              <MapIcon className="w-4 h-4" />
+              3D Karta
+            </Link>
+            {kpi.simulation_mode && (
+              <span className="inline-block px-3 py-1.5 bg-yellow-500/20 text-yellow-400 rounded-lg text-sm font-medium border border-yellow-500/30">
+                SIMULYATSIYA REJIMI
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500">Smena: <span className="font-bold text-slate-300">{kpi.shift}</span> | {new Date(kpi.as_of).toLocaleTimeString()}</p>
         </div>
       </header>

@@ -1,4 +1,4 @@
-# MineOS · ERP (Kon uchun hajm-nazorat va boshqaruv platformasi)
+# MineX · ERP (Kon uchun hajm-nazorat va boshqaruv platformasi)
 
 ## Loyiha Haqida
 DispatcherAI — bu  konda hajm nazoratini ta'minlovchi, ma'lumotlarni markazlashtiruvchi va inson omili / o'g'riliklarni kamaytiruvchi yechimdir. Ushbu platforma AI-Edge kameralari va Tarozi ma'lumotlarini o'zaro solishtirish (Control Loop) mexanizmi bilan ishlaydi.

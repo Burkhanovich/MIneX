@@ -1,5 +1,5 @@
 """
-app/models/database.py — SQLAlchemy ORM models for MineOS ERP.
+app/models/database.py — SQLAlchemy ORM models for Dispatcher AI.
 
 All timestamps stored as UTC. Tables:
   - users          : Operators, managers, admins

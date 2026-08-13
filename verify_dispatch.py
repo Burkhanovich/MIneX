@@ -1,7 +1,16 @@
 import urllib.request, json
 
-url = "http://localhost:8000/api/v1/gps/positions"
-data = json.loads(urllib.request.urlopen(url).read())
+BASE = "http://localhost:8000/api/v1"
+
+login_req = urllib.request.Request(
+    f"{BASE}/auth/login",
+    data=json.dumps({"username": "admin", "password": "admin123"}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+token = json.loads(urllib.request.urlopen(login_req).read())["access_token"]
+
+req = urllib.request.Request(f"{BASE}/gps/positions", headers={"Authorization": f"Bearer {token}"})
+data = json.loads(urllib.request.urlopen(req).read())
 
 print("Truck Status & Dispatch Verification")
 print("=" * 50)

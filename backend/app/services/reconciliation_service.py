@@ -12,7 +12,7 @@ Why this matters (investor pitch):
   mechanical weight measurement) cross-validate each other continuously.
   No single point of manipulation or failure can go undetected.
   This dual-source verification is the system's primary fraud-prevention
-  and accuracy guarantee — making MineOS a trust infrastructure, not just
+  and accuracy guarantee — making Dispatcher AI a trust infrastructure, not just
   a reporting tool.
 
 Formulas:

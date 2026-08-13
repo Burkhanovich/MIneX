@@ -1,4 +1,4 @@
-# MineOS - Investor uchun QA (Questions & Answers)
+# Dispatcher AI - Investor uchun QA (Questions & Answers)
 
 **Savol: Bu tizim qanday qilib o'g'irlik va inson omilini kamaytiradi?**  
 **Javob:** Tizim "Control Loop" (Nazorat Halqasi) arxitekturasida ishlaydi. Ekskavatorda ortilgan yuk hajmi (AI orqali) va tarozidan o'tgan yuk og'irligi (apparat darajasida) mustaqil tarzda o'lchanadi. Agar ekskavator 10 m³ yuk ortganini yozsa, lekin tarozidan 2 m³ yuk o'tsa (yoki umuman o'tmasa), tizim avtomatik tarzda "CHECK" statusini beradi va telegram orqali ogohlantiradi.

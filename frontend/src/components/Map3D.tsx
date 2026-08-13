@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useEffect, useRef, useState, useCallback } from "react";
+import { apiFetch } from "@/lib/api";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface WP   { lat: number; lon: number; alt: number; }
-interface VehicleRoute { vehicle_id: number; going: WP[]; returning: WP[]; }
 interface Vehicle {
   vehicle_id: number; plate: string;
   latitude: number; longitude: number; altitude_m: number;
@@ -32,6 +32,7 @@ interface TerrainStep {
 interface InterpEntry {
   fromProgress: number; toProgress: number;
   path: WP[];
+  pathCum?: number[];   // cumulative real-world distance (m) at each waypoint
   fromLat: number; fromLon: number; fromAlt: number;
   toLat:   number; toLon:   number; toAlt:   number;
   startMs: number; durationMs: number;
@@ -65,15 +66,40 @@ const BENCH_WALL: [number,number,number][] = BENCH_FLOOR.map(
   ([r,g,b]) => [Math.max(0,r-38), Math.max(0,g-30), Math.max(0,b-22)]
 );
 
-const API          = "http://localhost:8000/api/v1";
 const CENTER_LAT   = 41.4967;
 const CENTER_LON   = 64.5778;
 const POLL_MS      = 2000;    // server poll interval
 const INTERP_MS    = 2300;    // slightly longer → smooth overlap between polls
 
+// Backend (fleet_simulation.py) compresses truck speed 8x so a multi-km haul
+// road is watchable live (200/120 km/h sim ≈ 25/15 km/h real). Divide back
+// out only for the displayed tooltip value — the on-map motion itself stays
+// at the compressed pace.
+const DEMO_SPEED_COMPRESSION = 8;
+
 // ─── Linear (constant speed) interpolation — no acceleration/deceleration ────
 function easeInOut(t: number): number {
   return t; // Linear: perfectly constant speed, no ease-in or ease-out
+}
+
+// ─── Arc-length helpers ───────────────────────────────────────────────────────
+// Waypoints along the spiral haul road are NOT evenly spaced in real distance
+// (tight arcs deep in the pit vs. long rim-to-dump runs), so interpolating by
+// raw waypoint index made vehicles crawl on some segments and jump hundreds of
+// metres on others. Mirrors backend/app/services/terrain_service.py.
+function segmentLengthM(a: WP, b: WP): number {
+  const dlat = (b.lat - a.lat) * 111_000;
+  const dlon = (b.lon - a.lon) * 83_000;
+  const dalt = b.alt - a.alt;
+  return Math.sqrt(dlat * dlat + dlon * dlon + dalt * dalt);
+}
+
+function cumulativeDistances(waypoints: WP[]): number[] {
+  const cum = [0];
+  for (let i = 1; i < waypoints.length; i++) {
+    cum.push(cum[i - 1] + segmentLengthM(waypoints[i - 1], waypoints[i]));
+  }
+  return cum;
 }
 
 interface Map3DProps { showcaseMode?: boolean; }
@@ -86,6 +112,7 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
   const dragging  = useRef(false);
   const rightDrag = useRef(false);
   const lastMouse = useRef({ x: 0, y: 0 });
+  const hasInteracted = useRef(false);
 
   // Smooth interpolation state — updated on each server response
   const interpMap = useRef<Map<number, InterpEntry>>(new Map());
@@ -94,7 +121,6 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
   const [vehicles,   setVehicles]   = useState<Vehicle[]>([]);
   const [excavators, setExcavators] = useState<Excavator[]>([]);
   const [dumpPoints, setDumpPoints] = useState<DumpPoint[]>([]);
-  const [routes,     setRoutes]     = useState<VehicleRoute[]>([]);
   const [hovered,    setHovered]    = useState<{type:string;data:any;x:number;y:number}|null>(null);
   const [autoRotate, setAutoRotate] = useState(showcaseMode);
   const [showRoutes, setShowRoutes] = useState(true);
@@ -134,10 +160,17 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
         // Measure exact time elapsed between server updates with safeguard clamping
         duration = Math.max(POLL_MS * 0.8, Math.min(POLL_MS * 3.0, now - prev.startMs));
       }
-      
+
+      // Only recompute cumulative distances when the path actually changed —
+      // avoids ~75 sqrt ops/vehicle/frame for a value that's static within a leg.
+      const pathCum = pathChanged || !prev?.pathCum
+        ? (v.path && v.path.length > 0 ? cumulativeDistances(v.path) : undefined)
+        : prev.pathCum;
+
       interpMap.current.set(v.vehicle_id, {
         fromProgress: curProg, toProgress: v.path_progress || 0,
         path: v.path || [],
+        pathCum,
         fromLat: curLat, fromLon: curLon, fromAlt: curAlt,
         toLat: v.latitude, toLon: v.longitude, toAlt: v.altitude_m,
         startMs: now, durationMs: duration,
@@ -148,18 +181,50 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
 
   // ── Fetch static data once ─────────────────────────────────────────────────
   useEffect(() => {
-    fetch(`${API}/gps/terrain`).then(r => r.json())
+    apiFetch("/gps/terrain").then(r => r.json())
       .then(d => setTerrain(d.terrain || [])).catch(() => {});
-    fetch(`${API}/gps/routes`).then(r => r.json())
-      .then(d => setRoutes(d.routes || [])).catch(() => {});
   }, []);
+
+  // ── Auto-fit zoom so the pit fills the canvas instead of looking tiny ──────
+  // The base scale (0.055 px/m) was tuned for a small pit; the real Muruntov
+  // rim is ~1.3–1.6km radius, so at zoom=1 it only occupies a small fraction
+  // of the canvas. Fit the zoom to the actual rim size and canvas dimensions.
+  const autoFitZoom = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || terrain.length === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = canvas.width  / dpr;
+    const H = canvas.height / dpr;
+    if (W <= 0 || H <= 0) return;
+
+    const rim = terrain.reduce((a, b) => (a.step < b.step ? a : b));
+    let maxR = 0;
+    rim.polygon.forEach(([lon, lat]) => {
+      const dLat = (lat - CENTER_LAT) * 111_000;
+      const dLon = (lon - CENTER_LON) *  83_000;
+      const r = Math.hypot(dLat, dLon);
+      if (r > maxR) maxR = r;
+    });
+    if (maxR <= 0) return;
+
+    const BASE_S    = 0.055;
+    const targetPx  = Math.min(W, H) * 0.42; // rim radius ≈ 42% of the shorter side
+    const zoom      = targetPx / (maxR * BASE_S);
+    camRef.current.zoom = Math.max(0.2, Math.min(6, zoom));
+  }, [terrain]);
+
+  // Fit once terrain data is in, and again on canvas resize — but only until
+  // the user has manually zoomed/dragged, so we never fight their input.
+  useEffect(() => {
+    if (!hasInteracted.current) autoFitZoom();
+  }, [terrain, autoFitZoom]);
 
   // ── Poll live data ─────────────────────────────────────────────────────────
   useEffect(() => {
     const load = () => Promise.all([
-      fetch(`${API}/gps/positions`).then(r => r.json()).catch(() => null),
-      fetch(`${API}/gps/excavators`).then(r => r.json()).catch(() => null),
-      fetch(`${API}/gps/dump_points`).then(r => r.json()).catch(() => null),
+      apiFetch("/gps/positions").then(r => r.json()).catch(() => null),
+      apiFetch("/gps/excavators").then(r => r.json()).catch(() => null),
+      apiFetch("/gps/dump_points").then(r => r.json()).catch(() => null),
     ]).then(([pos, exc, dp]) => {
       if (pos?.positions)  setVehicles(pos.positions);
       if (exc?.excavators) setExcavators(exc.excavators);
@@ -389,16 +454,27 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
     // ── Vehicles with Decoupled Path Interpolation ──────────────────────────────
     const vehHits: {sx:number;sy:number;v:Vehicle;iLat:number;iLon:number;iAlt:number}[] = [];
     
-    // Path interpolator helper
-    const interpolateWP = (waypoints: WP[], progress: number): WP => {
+    // Path interpolator helper — by real cumulative distance, not waypoint index
+    // (see cumulativeDistances() above for why index-based broke movement).
+    const interpolateWP = (waypoints: WP[], progress: number, cumulative?: number[]): WP => {
       if (!waypoints || waypoints.length === 0) return { lat: 0, lon: 0, alt: 0 };
       if (progress <= 0) return waypoints[0];
       if (progress >= 1) return waypoints[waypoints.length - 1];
-      const idxF = progress * (waypoints.length - 1);
-      const idx = Math.floor(idxF);
-      const frac = idxF - idx;
-      const a = waypoints[idx];
-      const b = waypoints[Math.min(idx + 1, waypoints.length - 1)];
+
+      const cum = cumulative || cumulativeDistances(waypoints);
+      const total = cum[cum.length - 1];
+      if (total <= 0) return waypoints[0];
+
+      const target = progress * total;
+      let lo = 0, hi = waypoints.length - 1;
+      while (lo < hi - 1) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= target) lo = mid; else hi = mid;
+      }
+      const a = waypoints[lo];
+      const b = waypoints[hi];
+      const segLen = cum[hi] - cum[lo];
+      const frac = segLen > 0 ? (target - cum[lo]) / segLen : 0;
       return {
         lat: a.lat + (b.lat - a.lat) * frac,
         lon: a.lon + (b.lon - a.lon) * frac,
@@ -417,7 +493,7 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
         
         if (entry.path && entry.path.length > 0) {
             const p = entry.fromProgress + (entry.toProgress - entry.fromProgress) * clampT;
-            const wp = interpolateWP(entry.path, p);
+            const wp = interpolateWP(entry.path, p, entry.pathCum);
             iLat = wp.lat; iLon = wp.lon; iAlt = wp.alt;
         } else {
             iLat = entry.fromLat + (entry.toLat - entry.fromLat) * clampT;
@@ -468,7 +544,7 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
     });
 
     (canvas as any).__hit = { vehHits, excHits, dumpHits };
-  }, [terrain, vehicles, excavators, dumpPoints, routes, hovered,
+  }, [terrain, vehicles, excavators, dumpPoints, hovered,
       autoRotate, showRoutes, showLabels, project]);
 
   // ── 60fps loop ─────────────────────────────────────────────────────────────
@@ -489,18 +565,20 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
       canvas.height = Math.round(rect.height * dpr);
       const ctx = canvas.getContext("2d");
       if (ctx) ctx.scale(dpr, dpr);
+      if (!hasInteracted.current) autoFitZoom();
     };
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
     resize();
     return () => ro.disconnect();
-  }, []);
+  }, [autoFitZoom]);
 
   // ── Mouse ──────────────────────────────────────────────────────────────────
   const onDown = (e: React.MouseEvent) => {
     dragging.current  = true;
     rightDrag.current = e.button === 2;
     lastMouse.current = { x: e.clientX, y: e.clientY };
+    hasInteracted.current = true;
     setAutoRotate(false);
   };
   const onMove = (e: React.MouseEvent) => {
@@ -542,11 +620,14 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
   };
   const onUp    = () => { dragging.current = false; };
   const onWheel = (e: React.WheelEvent) => {
+    hasInteracted.current = true;
     camRef.current.zoom = Math.max(0.2, Math.min(6, camRef.current.zoom - e.deltaY * 0.0008));
   };
   const resetCam = () => {
     const c = camRef.current;
-    c.panX = 0; c.panY = 0; c.zoom = 1; c.rotation = -30; c.pitch = 58;
+    c.panX = 0; c.panY = 0; c.rotation = -30; c.pitch = 58;
+    hasInteracted.current = false;
+    autoFitZoom();
   };
 
   return (
@@ -611,9 +692,9 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
           className="px-3 py-2 rounded-lg text-xs font-medium border bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700 transition-all"
         >🎯 Markazga</button>
         <div className="flex gap-1">
-          <button onClick={() => { camRef.current.zoom = Math.min(6, camRef.current.zoom + 0.3); }}
+          <button onClick={() => { hasInteracted.current = true; camRef.current.zoom = Math.min(6, camRef.current.zoom + 0.3); }}
             className="flex-1 py-1.5 rounded-lg text-sm font-bold bg-slate-800/80 border border-slate-700 text-slate-300 hover:bg-slate-700">+</button>
-          <button onClick={() => { camRef.current.zoom = Math.max(0.2, camRef.current.zoom - 0.3); }}
+          <button onClick={() => { hasInteracted.current = true; camRef.current.zoom = Math.max(0.2, camRef.current.zoom - 0.3); }}
             className="flex-1 py-1.5 rounded-lg text-sm font-bold bg-slate-800/80 border border-slate-700 text-slate-300 hover:bg-slate-700">-</button>
         </div>
         <div className="bg-slate-800/80 border border-slate-700 rounded-lg px-2 py-2">
@@ -662,7 +743,7 @@ export default function Map3D({ showcaseMode = false }: Map3DProps) {
                   {STATUS_LABEL[hovered.data.status] || hovered.data.status}
                 </span>
                 <span className="text-slate-400">Tezlik:</span>
-                <span className="font-mono">{hovered.data.speed_kmh} km/soat</span>
+                <span className="font-mono">{Math.round(hovered.data.speed_kmh / DEMO_SPEED_COMPRESSION)} km/soat</span>
                 <span className="text-slate-400">Chuqurlik:</span>
                 <span className="font-mono text-red-400">{Math.abs(Math.round(hovered.data.altitude_m))} m</span>
                 <span className="text-slate-400">Geofence:</span>

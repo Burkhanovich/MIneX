@@ -13,6 +13,7 @@ import {
 } from "recharts";
 import { Activity, Truck, AlertTriangle, CheckCircle, Map as MapIcon } from "lucide-react";
 import Link from "next/link";
+import { apiFetch } from "@/lib/api";
 
 interface KPI {
   as_of: string;
@@ -33,13 +34,13 @@ export default function Dashboard() {
     // Polling simulation data from backend
     const fetchData = async () => {
       try {
-        const res = await fetch("http://localhost:8000/api/v1/dashboard/kpi");
+        const res = await apiFetch("/dashboard/kpi");
         if (res.ok) {
           const data = await res.json();
           setKpi(data);
         }
 
-        const chartRes = await fetch("http://localhost:8000/api/v1/dashboard/chart/weekly-volume");
+        const chartRes = await apiFetch("/dashboard/chart/weekly-volume");
         if (chartRes.ok) {
           const cData = await chartRes.json();
           setChartData(cData.data);
@@ -52,7 +53,7 @@ export default function Dashboard() {
     fetchData();
     // Chart data fetched only once — no polling to prevent re-animation
     const interval = setInterval(() => {
-      fetch("http://localhost:8000/api/v1/dashboard/kpi")
+      apiFetch("/dashboard/kpi")
         .then(r => r.ok ? r.json() : null)
         .then(data => { if (data) setKpi(data); })
         .catch(() => {});
@@ -73,7 +74,7 @@ export default function Dashboard() {
       <header className="mb-8 flex justify-between items-end border-b border-slate-800 pb-4">
         <div>
           <h1 className="text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-emerald-400">
-            MineOS · ERP
+            Dispatcher AI
           </h1>
           <p className="text-sm text-slate-400 mt-1">Hajm nazorati va logistika boshqaruvi</p>
         </div>

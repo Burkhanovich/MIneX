@@ -24,7 +24,7 @@ async def get_kpi(user: dict = Depends(get_current_user)):
         "as_of": now.isoformat(),
         "today_volume_m3": round(random.uniform(850, 1200), 1) if settings.SIMULATION_MODE else 0,
         "today_trips": random.randint(40, 80) if settings.SIMULATION_MODE else 0,
-        "active_vehicles": random.randint(4, 6) if settings.SIMULATION_MODE else 0,
+        "active_vehicles": 10 if settings.SIMULATION_MODE else 0,
         "shift": "A" if now.hour < 12 else "B",
         "discrepancy_pct": round(random.uniform(1.2, 7.5), 1) if settings.SIMULATION_MODE else 0,
         "discrepancy_status": "check" if random.random() > 0.6 else "ok",

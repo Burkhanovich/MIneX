@@ -34,8 +34,8 @@ of the optimal for uniform-cost graphs (approximation ratio).
 When real RL weights are available, replace _greedy_policy with
 _dqn_policy and load from WEIGHTS_PATH.
 
-STATUS:  MODULE READY — not wired into live simulation yet.
-         Import via:  from app.services.fleet_dispatcher import FleetDispatcher
+STATUS:  WIRED IN — drives excavator/dump-point selection in
+         app/services/fleet_simulation.py (VehicleState._pick_excavator/_pick_dump).
 ═══════════════════════════════════════════════════════════════════════════════
 """
 

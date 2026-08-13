@@ -1,11 +1,11 @@
-fastapi==0.111.0
-uvicorn[standard]==0.29.0
-sqlalchemy==2.0.30
-alembic==1.13.1
-# psycopg2-binary==2.9.9
-redis==5.0.4
-pydantic==2.7.1
-pydantic-settings==2.3.0
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+sqlalchemy==2.0.36
+alembic==1.14.0
+psycopg2-binary==2.9.10
+redis==5.2.0
+pydantic==2.10.3
+pydantic-settings==2.6.1
 pyserial==3.5
 pymodbus==3.6.8
 # mqtt-client==0.1.0
@@ -13,6 +13,9 @@ paho-mqtt==2.0.0
 httpx==0.27.0
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
+# passlib 1.7.4's bcrypt backend detection breaks on bcrypt>=4.1 (AttributeError:
+# module 'bcrypt' has no attribute '__about__'); pin to the last compatible release.
+bcrypt==4.0.1
 openpyxl==3.1.2
 reportlab==4.2.0
 schedule==1.2.2

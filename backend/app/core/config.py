@@ -8,7 +8,7 @@ from functools import lru_cache
 
 class Settings(BaseSettings):
     # App
-    APP_NAME: str = "MineOS ERP"
+    APP_NAME: str = "Dispatcher AI"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     SIMULATION_MODE: bool = True  # Always True until real hardware connected

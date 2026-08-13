@@ -1,5 +1,5 @@
 """
-data_simulation/synthetic_generator.py — Synthetic data generation for MineOS.
+data_simulation/synthetic_generator.py — Synthetic data generation for Dispatcher AI.
 Used during the 3-month MVP phase before hardware is installed.
 Generates:
 1. Simulated Weighbridge Tickets

@@ -85,7 +85,7 @@ class ModbusTCPWeighbridgeDriver:
             logger.error("pymodbus o'rnatilmagan — pip install pymodbus")
             raise
 
-    def read_weight(self, tare_kg: float) -> WeighReading:
+    def read_weight(self, tare_kg: float, vehicle_plate: Optional[str] = None) -> WeighReading:
         for attempt in range(self.retries):
             try:
                 result = self._client.read_holding_registers(
@@ -140,7 +140,7 @@ class SerialWeighbridgeDriver:
         )
         logger.info("Serial ulandi: %s @ %d", self.port, self.baudrate)
 
-    def read_weight(self, tare_kg: float) -> WeighReading:
+    def read_weight(self, tare_kg: float, vehicle_plate: Optional[str] = None) -> WeighReading:
         for attempt in range(3):
             try:
                 self._serial.write(b"S\r\n")  # Request stable weight

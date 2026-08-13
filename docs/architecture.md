@@ -1,6 +1,6 @@
-# MineOS · ERP Arxitekturasi
+# Dispatcher AI Arxitekturasi
 
-MineOS tizimi chekka qurilmalar (Edge AI), backend API va frontend dashboard'dan iborat markazlashgan va on-premise (kon ichida) ishlovchi tizimdir.
+Dispatcher AI tizimi chekka qurilmalar (Edge AI), backend API va frontend dashboard'dan iborat markazlashgan va on-premise (kon ichida) ishlovchi tizimdir.
 
 ## 1. Asosiy Modullar
 - **Modul 01: Tarozi (Weighbridge)** - RS-232/Modbus TCP orqali avtomobil tarozilaridan to'g'ridan-to'g'ri (inson ishtirokisiz) vaznni oladi.
